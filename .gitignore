@@ -7,4 +7,4 @@ venv/
 .idea/
 .vscode/
 .streamlit/
-app_old.pyc
+app_old.py
