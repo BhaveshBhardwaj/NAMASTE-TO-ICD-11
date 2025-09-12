@@ -1,0 +1,9 @@
+streamlit
+fastapi
+uvicorn[standard]
+requests
+pandas
+rapidfuzz
+tenacity
+google-generativeai
+python-dotenv
