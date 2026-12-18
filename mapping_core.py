@@ -285,3 +285,76 @@ def extract_premapped_candidate(term_data: Dict[str, Any]) -> Optional[Dict[str,
         "match_score": numeric_score,
         "source": "precomputed",
     }
+
+
+def batch_map_queries(
+    queries: List[str],
+    reference_df: Any,
+    token: str = "",
+    use_live_fallback: bool = False,
+    verify_ssl: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    """Map a list of NAMC codes or terms against reference_df with optional live ICD-11 fallback."""
+    results: List[Dict[str, Any]] = []
+    for raw_q in queries:
+        q = str(raw_q or "").strip()
+        if not q:
+            continue
+
+        matched_row = None
+        if reference_df is not None and not reference_df.empty:
+            for col in ("NAMC_CODE", "NAMC_term", "NAMC_term_diacritical"):
+                if col in reference_df.columns:
+                    hits = reference_df[
+                        reference_df[col].fillna("").astype(str).str.strip().str.lower()
+                        == q.lower()
+                    ]
+                    if not hits.empty:
+                        matched_row = hits.iloc[0].to_dict()
+                        break
+
+        if matched_row is not None:
+            cand = extract_premapped_candidate(matched_row)
+            if cand is None and use_live_fallback and token:
+                live = rank_icd_candidates(
+                    namc_term=matched_row.get("NAMC_term", q),
+                    short_def=matched_row.get("Short_definition", ""),
+                    long_def=matched_row.get("Long_definition", ""),
+                    token=token,
+                    top_k=1,
+                    verify_ssl=verify_ssl,
+                )
+                cand = live[0] if live else None
+            results.append(
+                {
+                    "input_query": q,
+                    "NAMC_CODE": matched_row.get("NAMC_CODE", ""),
+                    "NAMC_term": matched_row.get("NAMC_term", q),
+                    "Short_definition": matched_row.get("Short_definition", ""),
+                    "icd11_code": cand.get("theCode", "") if cand else "",
+                    "icd11_title": cand.get("title", "") if cand else "",
+                    "match_score": cand.get("match_score", 0.0) if cand else 0.0,
+                    "source": cand.get("source", "live") if cand else "unmapped",
+                }
+            )
+        else:
+            cand = None
+            if use_live_fallback and token:
+                live = rank_icd_candidates(
+                    namc_term=q, token=token, top_k=1, verify_ssl=verify_ssl
+                )
+                cand = live[0] if live else None
+            results.append(
+                {
+                    "input_query": q,
+                    "NAMC_CODE": "",
+                    "NAMC_term": q,
+                    "Short_definition": "",
+                    "icd11_code": cand.get("theCode", "") if cand else "",
+                    "icd11_title": cand.get("title", "") if cand else "",
+                    "match_score": cand.get("match_score", 0.0) if cand else 0.0,
+                    "source": "live" if cand else "not_found",
+                }
+            )
+
+    return results
