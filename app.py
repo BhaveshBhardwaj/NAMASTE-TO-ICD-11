@@ -7,10 +7,13 @@ import os
 import warnings
 
 # --- Core Libraries ---
-from rapidfuzz import fuzz
-from tenacity import retry, stop_after_attempt, wait_exponential_jitter, retry_if_exception_type
-import google.generativeai as genai
-from google.api_core import exceptions as google_exceptions
+from mapping_core import (
+    ICD11_MMS_CS_URL,
+    NAMASTE_CS_URL,
+    fetch_icd_access_token,
+    generate_definition,
+    rank_icd_candidates,
+)
 
 # --- FHIR Libraries ---
 from fhir.resources.condition import Condition
@@ -44,12 +47,6 @@ ICD_SSL_VERIFY = _get_config("ICD_SSL_VERIFY", "true").lower() in ("1", "true", 
 
 # --- File Paths & URLs ---
 PROCESSED_FILE_PATH = "mapped_namaste_data.parquet"
-ICD_TOKEN_URL = "https://icdaccessmanagement.who.int/connect/token"
-ICD_SEARCH_URL = "https://id.who.int/icd/release/11/2025-01/mms/search"
-
-# --- FHIR Canonical URLs ---
-NAMASTE_CS_URL = "http://health.gov.in/fhir/CodeSystem/NAMASTE"
-ICD11_MMS_CS_URL = "http://id.who.int/icd/release/11/mms"
 
 
 # =============================================================================
@@ -61,65 +58,39 @@ def get_icd_access_token():
     if not ICD_CLIENT_ID or not ICD_CLIENT_SECRET:
         st.error("ICD-11 credentials are not configured. Set ICD_CLIENT_ID and ICD_CLIENT_SECRET in .env or Streamlit secrets.")
         return None
-    data = {"client_id": ICD_CLIENT_ID, "client_secret": ICD_CLIENT_SECRET, "scope": "icdapi_access", "grant_type": "client_credentials"}
     try:
-        resp = requests.post(ICD_TOKEN_URL, data=data, verify=ICD_SSL_VERIFY, timeout=60)
-        resp.raise_for_status()
-        return resp.json()['access_token']
+        return fetch_icd_access_token(
+            client_id=ICD_CLIENT_ID,
+            client_secret=ICD_CLIENT_SECRET,
+            verify_ssl=ICD_SSL_VERIFY,
+        )
     except requests.RequestException as e:
         st.error(f"Could not get ICD-11 Token: {e}")
         return None
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential_jitter(initial=1, max=5))
-def icd11_search(query: str, token: str):
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Accept-Language": "en", "API-Version": "v2"}
-    params = {"q": query, "useFlexisearch": "true", "flatResults": "true"}
-    resp = requests.get(ICD_SEARCH_URL, headers=headers, params=params, verify=ICD_SSL_VERIFY, timeout=60)
-    resp.raise_for_status()
-    return resp.json().get("destinationEntities", [])
-
-@retry(
-    wait=wait_exponential_jitter(initial=5, max=60), stop=stop_after_attempt(5),
-    retry=retry_if_exception_type((google_exceptions.ResourceExhausted, google_exceptions.ServiceUnavailable)),
-    before_sleep=lambda retry_state: st.warning(f"Rate limit hit. Retrying in {retry_state.next_action.sleep:.0f}s...")
-)
 def generate_definition_with_ai(namc_term: str, long_def: str = "") -> str:
     if not GEMINI_API_KEY:
         st.error("Gemini API Key is not configured. Please set it as an environment variable.")
         return ""
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel('gemini-1.5-flash-latest')
-    prompt = (
-        f"Analyze the following Ayurvedic medical term and its existing long definition. "
-        f"Term: '{namc_term}'. Existing Long Definition: '{long_def}'. "
-        f"Based on this, provide a very concise, clinical English definition suitable for searching in a medical database like ICD-11. "
-        f"Respond with only the concise definition."
-    )
-    response = model.generate_content(prompt)
-    return response.text.strip().replace('\n', ' ').replace('"', "'")
+    try:
+        return generate_definition(namc_term, long_def=long_def, api_key=GEMINI_API_KEY)
+    except Exception as e:
+        st.error(f"Gemini API call failed: {e}")
+        return ""
 
 def find_icd_mapping_for_term(namc_term: str, definition: str, long_def: str = ""):
     token = get_icd_access_token()
-    if not token: return []
-    search_queries = [q for q in [definition, namc_term] if q and q.strip()]
-    agg_candidates, seen_uris = [], set()
-    for q in search_queries:
-        q_sanitized = re.sub(r'[^\w\s]', '', q)
-        if not q_sanitized.strip(): continue
-        try:
-            results = icd11_search(q_sanitized, token)
-            for item in results:
-                if (uri := item.get("id")) and uri not in seen_uris:
-                    agg_candidates.append(item)
-                    seen_uris.add(uri)
-        except Exception as e:
-            st.warning(f"ICD-11 API call for query '{q_sanitized}' failed: {e}")
-    search_text = f"{namc_term} {definition} {long_def}".strip()
-    for cand in agg_candidates:
-        icd_title_clean = re.sub('<[^<]+?>', '', cand.get("title", ""))
-        cand["match_score"] = round(fuzz.token_set_ratio(search_text, icd_title_clean), 2)
-        cand["title"] = icd_title_clean
-    return sorted(agg_candidates, key=lambda x: x.get("match_score", 0), reverse=True)[:3]
+    if not token:
+        return []
+    return rank_icd_candidates(
+        namc_term=namc_term,
+        short_def=definition,
+        long_def=long_def,
+        token=token,
+        top_k=3,
+        verify_ssl=ICD_SSL_VERIFY,
+        on_query_error=lambda q, e: st.warning(f"ICD-11 API call for query '{q}' failed: {e}"),
+    )
 
 # =============================================================================
 # DATA LOADING

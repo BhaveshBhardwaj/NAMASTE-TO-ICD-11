@@ -11,11 +11,13 @@ from typing import List, Dict, Any
 from dotenv import load_dotenv
 load_dotenv()
 from tqdm import tqdm
-from tenacity import retry, stop_after_attempt, wait_exponential_jitter, retry_if_exception_type
-from rapidfuzz import fuzz
-import google.generativeai as genai
-from google.api_core import exceptions as google_exceptions
 from urllib3.exceptions import InsecureRequestWarning
+
+from mapping_core import (
+    fetch_icd_access_token,
+    generate_definition,
+    rank_icd_candidates,
+)
 
 # --- Suppress Warnings & Configure Logging ---
 warnings.filterwarnings('ignore', category=InsecureRequestWarning)
@@ -27,27 +29,10 @@ ICD_CLIENT_ID = os.getenv("ICD_CLIENT_ID", "")
 ICD_CLIENT_SECRET = os.getenv("ICD_CLIENT_SECRET", "")
 ICD_SSL_VERIFY = os.getenv("ICD_SSL_VERIFY", "true").lower() in ("1", "true", "yes")
 RAW_NAMC_CSV_PATH = "NATIONAL AYURVEDA MORBIDITY CODES.csv"
-ICD_TOKEN_URL = "https://icdaccessmanagement.who.int/connect/token"
-ICD_SEARCH_URL = "https://id.who.int/icd/release/11/2025-01/mms/search"
 
 # --- CHECKPOINTING & OUTPUT FILES ---
 CHECKPOINT_FILE_PATH = "enriched_namc_checkpoint.csv"
 OUTPUT_FILE_PATH = "mapped_namaste_data.parquet"
-
-@retry(
-    wait=wait_exponential_jitter(initial=5, max=60),
-    stop=stop_after_attempt(5),
-    retry=retry_if_exception_type((
-        google_exceptions.ResourceExhausted,
-        google_exceptions.ServiceUnavailable,
-        google_exceptions.InternalServerError,
-    )),
-    before_sleep=lambda retry_state: logging.info(f"Rate limit hit or server error. Retrying in {retry_state.next_action.sleep:.2f} seconds...")
-)
-
-def generate_definition_with_retry(model, prompt: str) -> str:
-    response = model.generate_content(prompt)
-    return response.text.strip().replace('\n', ' ').replace('"', "'")
 
 # Use when paused in between runs
 # def enrich_dataframe_with_llm(df: pd.DataFrame) -> pd.DataFrame:
@@ -82,8 +67,6 @@ def enrich_dataframe_with_llm(df: pd.DataFrame) -> pd.DataFrame:
     if not GEMINI_API_KEY:
         logging.error("Gemini API Key is not configured. AI enrichment cannot proceed.")
         return df
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel('gemini-1.5-flash-latest')
     
     df_enriched = df.copy()
     processed_terms = set()
@@ -115,18 +98,9 @@ def enrich_dataframe_with_llm(df: pd.DataFrame) -> pd.DataFrame:
             namc_term = getattr(row, "NAMC_term", "")
             if not namc_term: continue
             
-            # --- MODIFICATION 1: Use Long_definition as context for the AI prompt ---
             long_def_context = getattr(row, "Long_definition", "")
-            prompt = (
-                f"Analyze the following Ayurvedic medical term and its existing long definition. "
-                f"Term: '{namc_term}'. "
-                f"Existing Long Definition: '{long_def_context}'. "
-                f"Based on this, provide a very concise, clinical English definition suitable for searching in a medical database like ICD-11. "
-                f"Respond with only the concise definition."
-            )
-            
             try:
-                definition = generate_definition_with_retry(model, prompt)
+                definition = generate_definition(namc_term, long_def=long_def_context, api_key=GEMINI_API_KEY)
             except Exception as e:
                 logging.error(f"FINAL ATTEMPT FAILED for '{namc_term}'. Error: {e}")
                 definition = "AI enrichment failed after multiple retries."
@@ -137,65 +111,30 @@ def enrich_dataframe_with_llm(df: pd.DataFrame) -> pd.DataFrame:
             
     return df_enriched
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential_jitter(initial=1, max=5))
-def get_icd_access_token(session: requests.Session) -> str:
-    if not ICD_CLIENT_ID or not ICD_CLIENT_SECRET:
-        raise RuntimeError("ICD_CLIENT_ID and ICD_CLIENT_SECRET must be set in environment variables or .env.")
-    data = {"client_id": ICD_CLIENT_ID, "client_secret": ICD_CLIENT_SECRET, "scope": "icdapi_access", "grant_type": "client_credentials"}
-    resp = session.post(ICD_TOKEN_URL, data=data, verify=ICD_SSL_VERIFY, timeout=60)
-    resp.raise_for_status()
-    return resp.json()['access_token']
-
-@retry(stop=stop_after_attempt(3), wait=wait_exponential_jitter(initial=1, max=5))
-def icd11_search(session: requests.Session, query: str, token: str) -> List[Dict[str, Any]]:
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Accept-Language": "en", "API-Version": "v2"}
-    params = {"q": query, "useFlexisearch": "true", "flatResults": "true"}
-    resp = session.get(ICD_SEARCH_URL, headers=headers, params=params, verify=ICD_SSL_VERIFY, timeout=60)
-    resp.raise_for_status()
-    return resp.json().get("destinationEntities", [])
-
 def map_namc_to_icd11(session: requests.Session, df: pd.DataFrame, token: str) -> pd.DataFrame:
     rows = []
     for row in tqdm(df.itertuples(index=False), total=len(df), desc="Mapping NAMC -> ICD-11"):
         row_dict = row._asdict()
         namc_term = row_dict.get("NAMC_term", "")
         short_def = row_dict.get("Short_definition", "")
-        # --- MODIFICATION 2: Use Long_definition for ICD-11 searching and scoring ---
         long_def = row_dict.get("Long_definition", "")
-        
-        # We still prioritize the short_def and namc_term for direct API queries
-        search_queries = [q for q in [short_def, namc_term] if q and q.strip()]
-        
-        agg_candidates, seen_uris = [], set()
-        for q in search_queries:
-            q_sanitized = re.sub(r'[^\w\s]', '', q)
-            if not q_sanitized.strip(): continue
-            try:
-                results = icd11_search(session, q_sanitized, token)
-                for item in results:
-                    if (uri := item.get("id")) and uri not in seen_uris:
-                        agg_candidates.append(item)
-                        seen_uris.add(uri)
-            except Exception as e:
-                logging.warning(f"Query '{q_sanitized}' failed: {e}")
-        
-        # We combine all text for the final, more accurate fuzzy score calculation
-        namc_search_text = f"{namc_term} {short_def} {long_def}".strip()
-        
-        for cand in agg_candidates:
-            icd_title = cand.get("title", "")
-            icd_title_clean = re.sub('<[^<]+?>', '', icd_title)
-            cand["match_score"] = round(fuzz.token_set_ratio(namc_search_text, icd_title_clean), 2)
-            cand["title"] = icd_title_clean
-            
-        top_candidates = sorted(agg_candidates, key=lambda x: x.get("match_score", 0), reverse=True)[:1]
-        
+
+        top_candidates = rank_icd_candidates(
+            namc_term=namc_term,
+            short_def=short_def,
+            long_def=long_def,
+            token=token,
+            top_k=1,
+            session=session,
+            verify_ssl=ICD_SSL_VERIFY,
+        )
+
         if top_candidates:
             row_dict["cand1_score"] = top_candidates[0].get("match_score")
             row_dict["cand1_icd_code"] = top_candidates[0].get("theCode")
             row_dict["cand1_icd_title"] = top_candidates[0].get("title")
         rows.append(row_dict)
-    
+
     return pd.DataFrame(rows)
 
 def main():
@@ -212,7 +151,12 @@ def main():
     
     with requests.Session() as session:
         logging.info("Acquiring ICD-11 API token for mapping...")
-        access_token = get_icd_access_token(session)
+        access_token = fetch_icd_access_token(
+            client_id=ICD_CLIENT_ID,
+            client_secret=ICD_CLIENT_SECRET,
+            session=session,
+            verify_ssl=ICD_SSL_VERIFY,
+        )
         logging.info("✅ ICD-11 token acquired.")
         df_mapped = map_namc_to_icd11(session, df_enriched, access_token)
 
