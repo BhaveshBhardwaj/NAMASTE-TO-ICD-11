@@ -3,7 +3,12 @@ fastapi
 uvicorn[standard]
 requests
 pandas
+pyarrow
 rapidfuzz
 tenacity
 google-generativeai
 python-dotenv
+fhir.resources
+tqdm
+pytest
+httpx

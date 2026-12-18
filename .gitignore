@@ -8,3 +8,4 @@ venv/
 .vscode/
 .streamlit/
 app_old.py
+verified_mappings.csv
