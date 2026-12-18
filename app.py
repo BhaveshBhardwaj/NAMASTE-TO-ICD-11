@@ -7,6 +7,8 @@ import os
 import warnings
 
 # --- Core Libraries ---
+import json
+from fhir_utils import build_fhir_concept_map, build_fhir_condition
 from mapping_core import (
     ICD11_MMS_CS_URL,
     NAMASTE_CS_URL,
@@ -16,10 +18,6 @@ from mapping_core import (
     generate_definition,
     rank_icd_candidates,
 )
-
-# --- FHIR Libraries ---
-from fhir.resources.condition import Condition
-from fhir.resources.coding import Coding
 
 # --- Suppress Warnings ---
 from urllib3.exceptions import InsecureRequestWarning
@@ -212,20 +210,46 @@ if mapped_df is not None:
                         st.divider()
                         
                         # --- FHIR RESOURCE EXPANDER ---
-                        with st.expander("📄 View Generated FHIR 'Condition' Resource"):
-                            top_candidate = st.session_state.candidates[0]
-                            condition_resource = Condition.construct(
-                                clinicalStatus={"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
-                                subject={"reference": "Patient/ABHA-12345"},
-                                code={
-                                    "text": term_data['NAMC_term'],
-                                    "coding": [
-                                        Coding(system=NAMASTE_CS_URL, code=term_data['NAMC_term'], display=term_data['NAMC_term']).dict(),
-                                        Coding(system=ICD11_MMS_CS_URL, code=top_candidate.get('theCode'), display=top_candidate.get('title')).dict()
-                                    ]
-                                }
+                        with st.expander("📄 View & Export Generated FHIR Resources", expanded=False):
+                            f_col1, f_col2 = st.columns(2)
+                            cand_labels = [
+                                f"#{idx + 1}: {c.get('theCode', 'N/A')} — {c.get('title', 'No Title')} ({c.get('match_score', 0)}%)"
+                                for idx, c in enumerate(st.session_state.candidates)
+                            ]
+                            selected_cand_idx = f_col1.selectbox(
+                                "Select ICD-11 Candidate for FHIR Binding",
+                                options=list(range(len(cand_labels))),
+                                format_func=lambda i: cand_labels[i],
                             )
-                            st.json(condition_resource.json(indent=2))
+                            patient_id_input = f_col2.text_input("Patient ABHA / ID", value="ABHA-12345")
+
+                            chosen_candidate = st.session_state.candidates[selected_cand_idx]
+                            condition_dict = build_fhir_condition(
+                                term_data, chosen_candidate, patient_id=patient_id_input
+                            )
+                            concept_map_dict = build_fhir_concept_map(
+                                [{"term_data": term_data, "candidate": chosen_candidate}]
+                            )
+
+                            fhir_tab1, fhir_tab2 = st.tabs(["FHIR Condition", "FHIR ConceptMap"])
+                            with fhir_tab1:
+                                condition_json = json.dumps(condition_dict, indent=2)
+                                st.json(condition_dict)
+                                st.download_button(
+                                    "⬇️ Download Condition JSON",
+                                    data=condition_json,
+                                    file_name=f"condition_{term_data.get('NAMC_CODE', 'namc')}.json",
+                                    mime="application/json",
+                                )
+                            with fhir_tab2:
+                                concept_map_json = json.dumps(concept_map_dict, indent=2)
+                                st.json(concept_map_dict)
+                                st.download_button(
+                                    "⬇️ Download ConceptMap JSON",
+                                    data=concept_map_json,
+                                    file_name=f"conceptmap_{term_data.get('NAMC_CODE', 'namc')}.json",
+                                    mime="application/json",
+                                )
         else:
             st.warning("No matching terms found in the processed data.")
 else:
