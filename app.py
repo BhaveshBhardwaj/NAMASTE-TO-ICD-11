@@ -10,7 +10,9 @@ import warnings
 from mapping_core import (
     ICD11_MMS_CS_URL,
     NAMASTE_CS_URL,
+    extract_premapped_candidate,
     fetch_icd_access_token,
+    filter_namaste_dataframe,
     generate_definition,
     rank_icd_candidates,
 )
@@ -113,18 +115,38 @@ st.title("🩺 Interactive NAMC to ICD-11 Mapping Tool")
 mapped_df = load_data()
 
 if mapped_df is not None:
-    st.markdown("Start typing an Ayurvedic term to get suggestions. Select a term to find its corresponding ICD-11 codes.")
+    # --- SIDEBAR FILTERS ---
+    with st.sidebar:
+        st.header("🔎 Search & Filters")
+        branches = ["All"]
+        if "Ontology_branches" in mapped_df.columns:
+            unique_branches = sorted(
+                b for b in mapped_df["Ontology_branches"].dropna().astype(str).unique() if b.strip()
+            )
+            branches.extend(unique_branches)
+        selected_branch = st.selectbox("Ontology Branch", branches)
+        min_score = st.slider("Min Pre-mapped Score (%)", 0, 100, 0, step=5)
+
+    st.markdown("Search by Ayurvedic term, NAMC code, Devanagari script, diacritics, or clinical definition.")
     
-    st.markdown("<h5>1. Enter a partial NAMC term (e.g., 'asthi', 'jvara')</h5>", unsafe_allow_html=True)
+    st.markdown("<h5>1. Search NAMC term, code, or definition (e.g., 'asthi', 'jvara', 'AA')</h5>", unsafe_allow_html=True)
     search_term = st.text_input("Search Box", label_visibility="collapsed")
 
-    if search_term:
-        filtered_df = mapped_df[mapped_df['NAMC_term'].str.contains(search_term, case=False, na=False)]
+    if search_term or selected_branch != "All" or min_score > 0:
+        filtered_df = filter_namaste_dataframe(
+            mapped_df,
+            query=search_term,
+            ontology_branch=selected_branch,
+            min_score=min_score,
+        )
         
         if not filtered_df.empty:
-            suggestion_map = {f"{row.NAMC_term} ({row.NAMC_term_DEVANAGARI})": row.NAMC_term for row in filtered_df.itertuples()}
+            suggestion_map = {
+                f"{row.NAMC_term} [{getattr(row, 'NAMC_CODE', '')}] ({getattr(row, 'NAMC_term_DEVANAGARI', '')})": row.NAMC_term
+                for row in filtered_df.head(100).itertuples()
+            }
             
-            st.markdown("<h5>2. Choose from the suggested options</h5>", unsafe_allow_html=True)
+            st.markdown(f"<h5>2. Choose from the suggested options ({len(filtered_df)} matches)</h5>", unsafe_allow_html=True)
             selected_formatted_term = st.selectbox("Choose from the suggested options", ["-"] + list(suggestion_map.keys()), label_visibility="collapsed")
 
             if selected_formatted_term != "-":
@@ -137,7 +159,8 @@ if mapped_df is not None:
                     if 'term' not in st.session_state or st.session_state.term != selected_term:
                         st.session_state.term = selected_term
                         st.session_state.definition = term_data.get('Short_definition', '')
-                        st.session_state.candidates = []
+                        premapped = extract_premapped_candidate(term_data)
+                        st.session_state.candidates = [premapped] if premapped else []
 
                     st.divider()
                     st.header("3. View Definition and Find Mapping")
@@ -159,14 +182,17 @@ if mapped_df is not None:
                         else:
                             st.write("**Clinical Definition:**")
                             st.write(f"> {current_definition}")
-                            if st.button("🔍 Find ICD-11 Mappings"):
+                            if st.button("🔍 Find Live ICD-11 Mappings"):
                                 with st.spinner(f"Searching ICD-11 for '{selected_term}'..."):
                                     candidates = find_icd_mapping_for_term(
                                         term_data['NAMC_term'], 
                                         current_definition,
                                         term_data.get('Long_definition', '')
                                     )
-                                    st.session_state.candidates = candidates
+                                    if candidates:
+                                        st.session_state.candidates = candidates
+                                    else:
+                                        st.info("Live ICD-11 lookup returned no new results; keeping pre-mapped fallback if available.")
                                     st.rerun()
 
                     # --- RESULTS SECTION ---

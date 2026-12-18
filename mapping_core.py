@@ -225,3 +225,63 @@ def rank_icd_candidates(
         agg_candidates, key=lambda x: x.get("match_score", 0.0), reverse=True
     )
     return ranked[:top_k]
+
+
+SEARCHABLE_COLUMNS = (
+    "NAMC_term",
+    "NAMC_CODE",
+    "NAMC_term_diacritical",
+    "NAMC_term_DEVANAGARI",
+    "Short_definition",
+)
+
+
+def filter_namaste_dataframe(
+    df: Any,
+    query: str = "",
+    ontology_branch: str = "All",
+    min_score: float = 0.0,
+) -> Any:
+    """Filter a NAMASTE DataFrame by multi-field query, ontology branch, and score."""
+    filtered = df
+    if ontology_branch and ontology_branch != "All" and "Ontology_branches" in filtered.columns:
+        filtered = filtered[
+            filtered["Ontology_branches"].fillna("").astype(str) == ontology_branch
+        ]
+
+    if min_score > 0 and "cand1_score" in filtered.columns:
+        scores = filtered["cand1_score"].fillna(0).astype(float)
+        filtered = filtered[scores >= float(min_score)]
+
+    q = (query or "").strip()
+    if q:
+        mask = None
+        for col in SEARCHABLE_COLUMNS:
+            if col in filtered.columns:
+                col_mask = filtered[col].fillna("").astype(str).str.contains(
+                    q, case=False, na=False, regex=False
+                )
+                mask = col_mask if mask is None else (mask | col_mask)
+        if mask is not None:
+            filtered = filtered[mask]
+
+    return filtered
+
+
+def extract_premapped_candidate(term_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the pre-computed ICD-11 candidate from Parquet row data if present."""
+    code = term_data.get("cand1_icd_code")
+    title = term_data.get("cand1_icd_title")
+    score = term_data.get("cand1_score")
+    if not code and not title:
+        return None
+    try:
+        numeric_score = round(float(score), 2) if score is not None and score == score else 0.0
+    except (TypeError, ValueError):
+        numeric_score = 0.0
+    return {
+        "theCode": str(code) if code else "N/A",
+        "title": str(title) if title else "Pre-mapped ICD-11 Term",
+        "match_score": numeric_score,
+        "source": "precomputed",
+    }
