@@ -7,14 +7,32 @@ import os
 import re
 from typing import Any, Callable, Dict, List, Optional
 
-import requests
 from dotenv import load_dotenv
-from tenacity import (
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential_jitter,
-)
+
+try:
+    import requests
+except ImportError:  # pragma: no cover
+    requests = None
+
+try:
+    from tenacity import (
+        retry,
+        retry_if_exception_type,
+        stop_after_attempt,
+        wait_exponential_jitter,
+    )
+except ImportError:  # pragma: no cover
+    def retry(*args, **kwargs):
+        return lambda fn: fn
+
+    def retry_if_exception_type(*args, **kwargs):
+        return None
+
+    def stop_after_attempt(*args, **kwargs):
+        return None
+
+    def wait_exponential_jitter(*args, **kwargs):
+        return None
 
 try:
     from rapidfuzz import fuzz

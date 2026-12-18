@@ -132,7 +132,9 @@ if mapped_df is not None:
         selected_branch = st.selectbox("Ontology Branch", branches)
         min_score = st.slider("Min Pre-mapped Score (%)", 0, 100, 0, step=5)
 
-    tab_single, tab_batch = st.tabs(["🔍 Single Term Mapping", "📦 Batch CSV Mapping"])
+    tab_single, tab_batch, tab_analytics = st.tabs(
+        ["🔍 Single Term Mapping", "📦 Batch CSV Mapping", "📊 Dataset Analytics"]
+    )
 
     with tab_single:
         st.markdown("Search by Ayurvedic term, NAMC code, Devanagari script, diacritics, or clinical definition.")
@@ -390,6 +392,51 @@ if mapped_df is not None:
                         file_name="namaste_icd11_bundle.json",
                         mime="application/json",
                     )
+
+    with tab_analytics:
+        st.subheader("📊 NAMASTE-to-ICD-11 Mapping Coverage & Quality")
+        total_terms = len(mapped_df)
+        has_def = (
+            mapped_df["Short_definition"].fillna("").astype(str).str.strip() != ""
+        ).sum() if "Short_definition" in mapped_df.columns else 0
+        has_icd = (
+            mapped_df["cand1_icd_code"].fillna("").astype(str).str.strip() != ""
+        ).sum() if "cand1_icd_code" in mapped_df.columns else 0
+        avg_score = (
+            round(float(mapped_df["cand1_score"].dropna().astype(float).mean()), 2)
+            if "cand1_score" in mapped_df.columns and not mapped_df["cand1_score"].dropna().empty
+            else 0.0
+        )
+        verified_count = len(load_verified_mappings())
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Total NAMC Terms", f"{total_terms:,}")
+        m2.metric("With Short Definition", f"{has_def:,}", f"{(100 * has_def / total_terms):.1f}%" if total_terms else "0%")
+        m3.metric("Pre-mapped to ICD-11", f"{has_icd:,}", f"{(100 * has_icd / total_terms):.1f}%" if total_terms else "0%")
+        m4.metric("Avg Match Score / Verified", f"{avg_score}%", f"{verified_count} reviewed")
+
+        c_left, c_right = st.columns(2)
+        with c_left:
+            if "cand1_score" in mapped_df.columns:
+                st.markdown("**Match Score Distribution**")
+                scores = mapped_df["cand1_score"].dropna().astype(float)
+                bins = pd.cut(scores, bins=[0, 40, 60, 80, 100], labels=["0-40%", "40-60%", "60-80%", "80-100%"])
+                st.bar_chart(bins.value_counts().sort_index())
+        with c_right:
+            if "Ontology_branches" in mapped_df.columns:
+                st.markdown("**Top Ontology Branches**")
+                branch_counts = (
+                    mapped_df["Ontology_branches"]
+                    .fillna("")
+                    .astype(str)
+                    .loc[lambda s: s.str.strip() != ""]
+                    .value_counts()
+                    .head(10)
+                )
+                if not branch_counts.empty:
+                    st.bar_chart(branch_counts)
+                else:
+                    st.info("No ontology branch annotations found in the dataset.")
 else:
     st.error(f"Error: The processed data file '{PROCESSED_FILE_PATH}' was not found.", icon="🚨")
     st.info(f"Please run the `preprocess_data.py` script from your terminal to generate the required data file.")
