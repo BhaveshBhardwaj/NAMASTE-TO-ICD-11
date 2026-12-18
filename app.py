@@ -25,10 +25,22 @@ warnings.filterwarnings('ignore', category=InsecureRequestWarning)
 # =============================================================================
 
 # --- API Keys & Credentials ---
-GEMINI_API_KEY = 'AIzaSyADZUoArsrIXJCAGYKh1Po89A8egoGFqFw'
-print(GEMINI_API_KEY)
-ICD_CLIENT_ID = '12f7a476-c580-4145-aaad-b52fe481a614_055a0af2-3a95-4a62-adc3-8106c96ad99d'
-ICD_CLIENT_SECRET = 'r6rqk5X/VBkyjK0lUMxB0wxlq1IVnP0eLeex5anBPJs='
+from dotenv import load_dotenv
+load_dotenv()
+
+def _get_config(key: str, default: str = "") -> str:
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        return st.secrets.get(key, default)
+    except Exception:
+        return default
+
+GEMINI_API_KEY = _get_config("GEMINI_API_KEY")
+ICD_CLIENT_ID = _get_config("ICD_CLIENT_ID")
+ICD_CLIENT_SECRET = _get_config("ICD_CLIENT_SECRET")
+ICD_SSL_VERIFY = _get_config("ICD_SSL_VERIFY", "true").lower() in ("1", "true", "yes")
 
 # --- File Paths & URLs ---
 PROCESSED_FILE_PATH = "mapped_namaste_data.parquet"
@@ -46,9 +58,12 @@ ICD11_MMS_CS_URL = "http://id.who.int/icd/release/11/mms"
 
 @st.cache_resource(ttl=3600)
 def get_icd_access_token():
+    if not ICD_CLIENT_ID or not ICD_CLIENT_SECRET:
+        st.error("ICD-11 credentials are not configured. Set ICD_CLIENT_ID and ICD_CLIENT_SECRET in .env or Streamlit secrets.")
+        return None
     data = {"client_id": ICD_CLIENT_ID, "client_secret": ICD_CLIENT_SECRET, "scope": "icdapi_access", "grant_type": "client_credentials"}
     try:
-        resp = requests.post(ICD_TOKEN_URL, data=data, verify=False, timeout=60)
+        resp = requests.post(ICD_TOKEN_URL, data=data, verify=ICD_SSL_VERIFY, timeout=60)
         resp.raise_for_status()
         return resp.json()['access_token']
     except requests.RequestException as e:
@@ -59,7 +74,7 @@ def get_icd_access_token():
 def icd11_search(query: str, token: str):
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Accept-Language": "en", "API-Version": "v2"}
     params = {"q": query, "useFlexisearch": "true", "flatResults": "true"}
-    resp = requests.get(ICD_SEARCH_URL, headers=headers, params=params, verify=False, timeout=60)
+    resp = requests.get(ICD_SEARCH_URL, headers=headers, params=params, verify=ICD_SSL_VERIFY, timeout=60)
     resp.raise_for_status()
     return resp.json().get("destinationEntities", [])
 

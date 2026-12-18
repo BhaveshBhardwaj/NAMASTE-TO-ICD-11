@@ -22,10 +22,10 @@ warnings.filterwarnings('ignore', category=InsecureRequestWarning)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # --- Configuration ---
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-print(GEMINI_API_KEY)
-ICD_CLIENT_ID = '12f7a476-c580-4145-aaad-b52fe481a614_055a0af2-3a95-4a62-adc3-8106c96ad99d'
-ICD_CLIENT_SECRET = 'r6rqk5X/VBkyjK0lUMxB0wxlq1IVnP0eLeex5anBPJs='
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+ICD_CLIENT_ID = os.getenv("ICD_CLIENT_ID", "")
+ICD_CLIENT_SECRET = os.getenv("ICD_CLIENT_SECRET", "")
+ICD_SSL_VERIFY = os.getenv("ICD_SSL_VERIFY", "true").lower() in ("1", "true", "yes")
 RAW_NAMC_CSV_PATH = "NATIONAL AYURVEDA MORBIDITY CODES.csv"
 ICD_TOKEN_URL = "https://icdaccessmanagement.who.int/connect/token"
 ICD_SEARCH_URL = "https://id.who.int/icd/release/11/2025-01/mms/search"
@@ -139,8 +139,10 @@ def enrich_dataframe_with_llm(df: pd.DataFrame) -> pd.DataFrame:
 
 @retry(stop=stop_after_attempt(3), wait=wait_exponential_jitter(initial=1, max=5))
 def get_icd_access_token(session: requests.Session) -> str:
+    if not ICD_CLIENT_ID or not ICD_CLIENT_SECRET:
+        raise RuntimeError("ICD_CLIENT_ID and ICD_CLIENT_SECRET must be set in environment variables or .env.")
     data = {"client_id": ICD_CLIENT_ID, "client_secret": ICD_CLIENT_SECRET, "scope": "icdapi_access", "grant_type": "client_credentials"}
-    resp = session.post(ICD_TOKEN_URL, data=data, verify=False)
+    resp = session.post(ICD_TOKEN_URL, data=data, verify=ICD_SSL_VERIFY, timeout=60)
     resp.raise_for_status()
     return resp.json()['access_token']
 
@@ -148,7 +150,7 @@ def get_icd_access_token(session: requests.Session) -> str:
 def icd11_search(session: requests.Session, query: str, token: str) -> List[Dict[str, Any]]:
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Accept-Language": "en", "API-Version": "v2"}
     params = {"q": query, "useFlexisearch": "true", "flatResults": "true"}
-    resp = session.get(ICD_SEARCH_URL, headers=headers, params=params, verify=False)
+    resp = session.get(ICD_SEARCH_URL, headers=headers, params=params, verify=ICD_SSL_VERIFY, timeout=60)
     resp.raise_for_status()
     return resp.json().get("destinationEntities", [])
 
