@@ -18,6 +18,12 @@ from mapping_core import (
     generate_definition,
     rank_icd_candidates,
 )
+from review_store import (
+    DEFAULT_REVIEW_FILE,
+    get_verified_mapping,
+    load_verified_mappings,
+    save_verified_mapping,
+)
 
 # --- Suppress Warnings ---
 from urllib3.exceptions import InsecureRequestWarning
@@ -249,6 +255,80 @@ if mapped_df is not None:
                                     data=concept_map_json,
                                     file_name=f"conceptmap_{term_data.get('NAMC_CODE', 'namc')}.json",
                                     mime="application/json",
+                                )
+
+                        # --- CLINICIAN REVIEW & OVERRIDE ---
+                        with st.expander("🩺 Clinician Review & Mapping Override"):
+                            existing_review = get_verified_mapping(term_data["NAMC_term"])
+                            if existing_review:
+                                st.success(
+                                    f"Verified ({existing_review['status']}): "
+                                    f"**{existing_review['icd11_code']}** — {existing_review['icd11_title']} "
+                                    f"(by {existing_review.get('reviewer') or 'Clinician'} at {existing_review['updated_at']})"
+                                )
+                            review_mode = st.radio(
+                                "Review Action",
+                                ["Approve Selected Candidate", "Manual Override"],
+                                horizontal=True,
+                            )
+                            r_col1, r_col2 = st.columns(2)
+                            if review_mode == "Approve Selected Candidate":
+                                override_code = r_col1.text_input(
+                                    "ICD-11 Code",
+                                    value=str(chosen_candidate.get("theCode", "")),
+                                    disabled=True,
+                                )
+                                override_title = r_col2.text_input(
+                                    "ICD-11 Title",
+                                    value=str(chosen_candidate.get("title", "")),
+                                    disabled=True,
+                                )
+                                review_status = "approved"
+                            else:
+                                override_code = r_col1.text_input(
+                                    "Override ICD-11 Code",
+                                    value=existing_review["icd11_code"] if existing_review else "",
+                                )
+                                override_title = r_col2.text_input(
+                                    "Override ICD-11 Title",
+                                    value=existing_review["icd11_title"] if existing_review else "",
+                                )
+                                review_status = "overridden"
+
+                            r_col3, r_col4 = st.columns(2)
+                            reviewer_name = r_col3.text_input(
+                                "Reviewer Name / ID",
+                                value=existing_review.get("reviewer", "") if existing_review else "",
+                            )
+                            review_notes = r_col4.text_input(
+                                "Clinical Notes",
+                                value=existing_review.get("notes", "") if existing_review else "",
+                            )
+
+                            if st.button("💾 Save Verified Mapping"):
+                                if not override_code.strip():
+                                    st.warning("Please provide a valid ICD-11 code before saving.")
+                                else:
+                                    save_verified_mapping(
+                                        namc_code=str(term_data.get("NAMC_CODE", "")),
+                                        namc_term=term_data["NAMC_term"],
+                                        icd11_code=override_code,
+                                        icd11_title=override_title,
+                                        status=review_status,
+                                        reviewer=reviewer_name,
+                                        notes=review_notes,
+                                    )
+                                    st.success("Saved verified mapping to review log.")
+                                    st.rerun()
+
+                            all_reviews = load_verified_mappings()
+                            if all_reviews:
+                                reviews_csv = pd.DataFrame(all_reviews).to_csv(index=False)
+                                st.download_button(
+                                    f"⬇️ Export All Verified Mappings ({len(all_reviews)})",
+                                    data=reviews_csv,
+                                    file_name=DEFAULT_REVIEW_FILE,
+                                    mime="text/csv",
                                 )
         else:
             st.warning("No matching terms found in the processed data.")
