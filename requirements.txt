@@ -1,9 +1,8 @@
-streamlit
-fastapi
-uvicorn[standard]
-requests
-pandas
-rapidfuzz
-tenacity
-google-generativeai
-python-dotenv
+pandas>=2.0
+pyarrow>=14
+python-dotenv>=1.0
+rapidfuzz>=3.0
+requests>=2.31
+streamlit>=1.37
+tenacity>=8.2
+tqdm>=4.66
